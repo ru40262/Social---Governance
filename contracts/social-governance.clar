@@ -9,6 +9,13 @@
 
 (define-data-var proposal-counter uint u0)
 
+(define-constant ERR_USER_NOT_FOUND (err u201))
+(define-constant ERR_INSUFFICIENT_REPUTATION (err u202))
+(define-constant ERR_INVALID_AMOUNT (err u203))
+
+(define-data-var reputation-threshold uint u100)
+(define-data-var decay-rate uint u5)
+
 (define-map proposals
   uint
   {
@@ -213,4 +220,178 @@
 
 (define-read-only (get-voter-history (voter principal) (proposal-id uint))
   (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
+
+
+
+
+(define-map user-reputation
+  principal
+  {
+    score: uint,
+    participation-count: uint,
+    successful-proposals: uint,
+    last-activity: uint
+  }
+)
+
+(define-map reputation-history
+  { user: principal, activity-id: uint }
+  {
+    activity-type: (string-ascii 20),
+    score-change: int,
+    block-height: uint
+  }
+)
+
+(define-data-var activity-counter uint u0)
+
+(define-read-only (get-reputation (user principal))
+  (match (map-get? user-reputation user)
+    reputation (ok reputation)
+    (ok { score: u0, participation-count: u0, successful-proposals: u0, last-activity: u0 })
+  )
+)
+
+(define-read-only (get-reputation-score (user principal))
+  (match (map-get? user-reputation user)
+    reputation (get score reputation)
+    u0
+  )
+)
+
+(define-read-only (calculate-voting-weight (user principal))
+  (let
+    (
+      (base-weight u100)
+      (reputation-score (get-reputation-score user))
+      (reputation-bonus (/ reputation-score u10))
+    )
+    (+ base-weight reputation-bonus)
+  )
+)
+
+(define-read-only (is-trusted-user (user principal))
+  (>= (get-reputation-score user) (var-get reputation-threshold))
+)
+
+(define-read-only (get-activity-history (user principal) (activity-id uint))
+  (map-get? reputation-history { user: user, activity-id: activity-id })
+)
+
+(define-public (record-participation (user principal) (activity-type (string-ascii 20)))
+  (let
+    (
+      (current-reputation (unwrap! (get-reputation user) ERR_USER_NOT_FOUND))
+      (activity-id (+ (var-get activity-counter) u1))
+      (score-increase u10)
+    )
+    (map-set user-reputation user
+      {
+        score: (+ (get score current-reputation) score-increase),
+        participation-count: (+ (get participation-count current-reputation) u1),
+        successful-proposals: (get successful-proposals current-reputation),
+        last-activity: stacks-block-height
+      }
+    )
+    (map-set reputation-history { user: user, activity-id: activity-id }
+      {
+        activity-type: activity-type,
+        score-change: (to-int score-increase),
+        block-height: stacks-block-height
+      }
+    )
+    (var-set activity-counter activity-id)
+    (ok true)
+  )
+)
+
+(define-public (record-successful-proposal (user principal))
+  (let
+    (
+      (current-reputation (unwrap! (get-reputation user) ERR_USER_NOT_FOUND))
+      (activity-id (+ (var-get activity-counter) u1))
+      (score-increase u50)
+    )
+    (map-set user-reputation user
+      {
+        score: (+ (get score current-reputation) score-increase),
+        participation-count: (get participation-count current-reputation),
+        successful-proposals: (+ (get successful-proposals current-reputation) u1),
+        last-activity: stacks-block-height
+      }
+    )
+    (map-set reputation-history { user: user, activity-id: activity-id }
+      {
+        activity-type: "successful-proposal",
+        score-change: (to-int score-increase),
+        block-height: stacks-block-height
+      }
+    )
+    (var-set activity-counter activity-id)
+    (ok true)
+  )
+)
+
+(define-public (penalize-user (user principal) (penalty uint))
+  (let
+    (
+      (current-reputation (unwrap! (get-reputation user) ERR_USER_NOT_FOUND))
+      (activity-id (+ (var-get activity-counter) u1))
+      (new-score (if (>= (get score current-reputation) penalty)
+                   (- (get score current-reputation) penalty)
+                   u0))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-set user-reputation user
+      {
+        score: new-score,
+        participation-count: (get participation-count current-reputation),
+        successful-proposals: (get successful-proposals current-reputation),
+        last-activity: stacks-block-height
+      }
+    )
+    (map-set reputation-history { user: user, activity-id: activity-id }
+      {
+        activity-type: "penalty",
+        score-change: (to-int (- penalty)),
+        block-height: stacks-block-height
+      }
+    )
+    (var-set activity-counter activity-id)
+    (ok true)
+  )
+)
+
+(define-public (apply-decay)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (ok true)
+  )
+)
+
+(define-public (set-reputation-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set reputation-threshold new-threshold)
+    (ok true)
+  )
+)
+
+(define-read-only (get-user-tier (user principal))
+  (let
+    (
+      (reputation-score (get-reputation-score user))
+    )
+    (if (>= reputation-score u500)
+      "expert"
+      (if (>= reputation-score u200)
+        "experienced"
+        (if (>= reputation-score u50)
+          "active"
+          "newcomer"
+        )
+      )
+    )
+  )
 )
