@@ -6,6 +6,7 @@
 (define-constant ERR_INSUFFICIENT_PAYMENT (err u104))
 (define-constant ERR_PROPOSAL_ACTIVE (err u105))
 (define-constant ERR_INVALID_VOTES (err u106))
+(define-constant ERR_INVALID_TIME_WEIGHT (err u107))
 
 (define-data-var proposal-counter uint u0)
 
@@ -31,7 +32,7 @@
 
 (define-map votes
   { proposal-id: uint, voter: principal }
-  { vote-count: uint, cost-paid: uint }
+  { vote-count: uint, cost-paid: uint, time-weight: uint, vote-block: uint }
 )
 
 (define-map proposal-results
@@ -76,6 +77,47 @@
   )
 )
 
+(define-read-only (calculate-time-weight (proposal-id uint) (current-block uint))
+  (match (map-get? proposals proposal-id)
+    proposal
+    (let
+      (
+        (proposal-start (- (get end-block proposal) u144))
+        (proposal-duration u144)
+        (blocks-elapsed (- current-block proposal-start))
+        (time-factor (if (>= blocks-elapsed proposal-duration) 
+                      proposal-duration 
+                      blocks-elapsed))
+        (weight-multiplier (- u200 (/ (* time-factor u100) proposal-duration)))
+      )
+      (if (< weight-multiplier u100) u100 weight-multiplier)
+    )
+    u100
+  )
+)
+
+(define-read-only (get-voting-phase (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal
+    (let
+      (
+        (proposal-start (- (get end-block proposal) u144))
+        (proposal-duration u144)
+        (current-progress (- stacks-block-height proposal-start))
+        (progress-percentage (/ (* current-progress u100) proposal-duration))
+      )
+      (if (<= progress-percentage u25)
+        "early"
+        (if (<= progress-percentage u75)
+          "middle"
+          "late"
+        )
+      )
+    )
+    "unknown"
+  )
+)
+
 (define-public (create-proposal (title (string-ascii 100)) (description (string-ascii 500)) (duration uint))
   (let
     (
@@ -113,25 +155,30 @@
       (vote-cost (calculate-vote-cost vote-strength))
       (existing-vote (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
       (current-results (unwrap! (map-get? proposal-results proposal-id) ERR_PROPOSAL_NOT_FOUND))
+      (time-weight (calculate-time-weight proposal-id stacks-block-height))
+      (weighted-vote-strength (/ (* vote-strength time-weight) u100))
     )
     (asserts! (> vote-strength u0) ERR_INVALID_VOTES)
     (asserts! (< stacks-block-height (get end-block proposal)) ERR_PROPOSAL_ENDED)
     (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
     (asserts! (>= (stx-get-balance tx-sender) vote-cost) ERR_INSUFFICIENT_PAYMENT)
+    (asserts! (>= time-weight u100) ERR_INVALID_TIME_WEIGHT)
     
     (try! (stx-transfer? vote-cost tx-sender (as-contract tx-sender)))
     
     (map-set votes { proposal-id: proposal-id, voter: tx-sender }
       {
         vote-count: vote-strength,
-        cost-paid: vote-cost
+        cost-paid: vote-cost,
+        time-weight: time-weight,
+        vote-block: stacks-block-height
       }
     )
     
     (map-set proposals proposal-id
       (merge proposal
         {
-          total-votes: (+ (get total-votes proposal) vote-strength),
+          total-votes: (+ (get total-votes proposal) weighted-vote-strength),
           total-cost: (+ (get total-cost proposal) vote-cost)
         }
       )
@@ -141,7 +188,7 @@
       (map-set proposal-results proposal-id
         (merge current-results
           {
-            yes-votes: (+ (get yes-votes current-results) vote-strength),
+            yes-votes: (+ (get yes-votes current-results) weighted-vote-strength),
             yes-cost: (+ (get yes-cost current-results) vote-cost)
           }
         )
@@ -149,7 +196,7 @@
       (map-set proposal-results proposal-id
         (merge current-results
           {
-            no-votes: (+ (get no-votes current-results) vote-strength),
+            no-votes: (+ (get no-votes current-results) weighted-vote-strength),
             no-cost: (+ (get no-cost current-results) vote-cost)
           }
         )
@@ -220,6 +267,32 @@
 
 (define-read-only (get-voter-history (voter principal) (proposal-id uint))
   (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-time-weighted-vote-info (proposal-id uint) (voter principal))
+  (match (map-get? votes { proposal-id: proposal-id, voter: voter })
+    vote-info
+    (ok {
+      original-strength: (get vote-count vote-info),
+      time-weight: (get time-weight vote-info),
+      effective-strength: (/ (* (get vote-count vote-info) (get time-weight vote-info)) u100),
+      vote-block: (get vote-block vote-info),
+      voting-phase: (get-voting-phase proposal-id)
+    })
+    ERR_PROPOSAL_NOT_FOUND
+  )
+)
+
+(define-read-only (calculate-early-voter-bonus (proposal-id uint))
+  (let
+    (
+      (current-weight (calculate-time-weight proposal-id stacks-block-height))
+    )
+    (if (> current-weight u150)
+      (- current-weight u100)
+      u0
+    )
+  )
 )
 
 
