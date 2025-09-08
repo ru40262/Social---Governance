@@ -7,6 +7,9 @@
 (define-constant ERR_PROPOSAL_ACTIVE (err u105))
 (define-constant ERR_INVALID_VOTES (err u106))
 (define-constant ERR_INVALID_TIME_WEIGHT (err u107))
+(define-constant ERR_INSUFFICIENT_TREASURY (err u108))
+(define-constant ERR_FUNDING_LIMIT_EXCEEDED (err u109))
+(define-constant ERR_INVALID_RECIPIENT (err u110))
 
 (define-data-var proposal-counter uint u0)
 
@@ -16,6 +19,9 @@
 
 (define-data-var reputation-threshold uint u100)
 (define-data-var decay-rate uint u5)
+(define-data-var treasury-balance uint u0)
+(define-data-var max-funding-per-proposal uint u1000000)
+(define-data-var total-allocated uint u0)
 
 (define-map proposals
   uint
@@ -26,7 +32,10 @@
     end-block: uint,
     total-votes: uint,
     total-cost: uint,
-    executed: bool
+    executed: bool,
+    funding-request: uint,
+    funding-recipient: (optional principal),
+    funded: bool
   }
 )
 
@@ -38,6 +47,26 @@
 (define-map proposal-results
   uint
   { yes-votes: uint, no-votes: uint, yes-cost: uint, no-cost: uint }
+)
+
+(define-map treasury-allocations
+  uint
+  {
+    proposal-id: uint,
+    amount: uint,
+    recipient: principal,
+    allocated-at: uint,
+    claimed: bool
+  }
+)
+
+(define-map funding-history
+  principal
+  {
+    total-received: uint,
+    proposals-funded: uint,
+    last-funding: uint
+  }
 )
 
 (define-read-only (get-proposal (proposal-id uint))
@@ -132,7 +161,48 @@
         end-block: end-block,
         total-votes: u0,
         total-cost: u0,
-        executed: false
+        executed: false,
+        funding-request: u0,
+        funding-recipient: none,
+        funded: false
+      }
+    )
+    (map-set proposal-results proposal-id
+      {
+        yes-votes: u0,
+        no-votes: u0,
+        yes-cost: u0,
+        no-cost: u0
+      }
+    )
+    (var-set proposal-counter proposal-id)
+    (ok proposal-id)
+  )
+)
+
+(define-public (create-funding-proposal (title (string-ascii 100)) (description (string-ascii 500)) (duration uint) (funding-amount uint) (recipient principal))
+  (let
+    (
+      (proposal-id (+ (var-get proposal-counter) u1))
+      (end-block (+ stacks-block-height duration))
+      (current-treasury (var-get treasury-balance))
+    )
+    (asserts! (<= funding-amount (var-get max-funding-per-proposal)) ERR_FUNDING_LIMIT_EXCEEDED)
+    (asserts! (<= funding-amount current-treasury) ERR_INSUFFICIENT_TREASURY)
+    (asserts! (not (is-eq recipient (as-contract tx-sender))) ERR_INVALID_RECIPIENT)
+    
+    (map-set proposals proposal-id
+      {
+        title: title,
+        description: description,
+        creator: tx-sender,
+        end-block: end-block,
+        total-votes: u0,
+        total-cost: u0,
+        executed: false,
+        funding-request: funding-amount,
+        funding-recipient: (some recipient),
+        funded: false
       }
     )
     (map-set proposal-results proposal-id
@@ -212,6 +282,9 @@
     (
       (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
       (results (unwrap! (map-get? proposal-results proposal-id) ERR_PROPOSAL_NOT_FOUND))
+      (proposal-passed (> (get yes-votes results) (get no-votes results)))
+      (funding-amount (get funding-request proposal))
+      (funding-recipient (get funding-recipient proposal))
     )
     (asserts! (>= stacks-block-height (get end-block proposal)) ERR_PROPOSAL_ACTIVE)
     (asserts! (not (get executed proposal)) ERR_PROPOSAL_ENDED)
@@ -220,7 +293,17 @@
       (merge proposal { executed: true })
     )
     
-    (ok (> (get yes-votes results) (get no-votes results)))
+    (if (and proposal-passed (> funding-amount u0) (is-some funding-recipient))
+      (begin
+        (try! (allocate-funds proposal-id funding-amount (unwrap-panic funding-recipient)))
+        (map-set proposals proposal-id
+          (merge proposal { executed: true, funded: true })
+        )
+      )
+      true
+    )
+    
+    (ok proposal-passed)
   )
 )
 
@@ -292,6 +375,81 @@
       (- current-weight u100)
       u0
     )
+  )
+)
+
+(define-read-only (get-treasury-balance)
+  (var-get treasury-balance)
+)
+
+(define-read-only (get-available-treasury)
+  (let
+    (
+      (total-balance (var-get treasury-balance))
+      (allocated-amount (var-get total-allocated))
+    )
+    (if (>= total-balance allocated-amount)
+      (- total-balance allocated-amount)
+      u0
+    )
+  )
+)
+
+(define-read-only (get-funding-history (recipient principal))
+  (match (map-get? funding-history recipient)
+    history (ok history)
+    (ok { total-received: u0, proposals-funded: u0, last-funding: u0 })
+  )
+)
+
+(define-read-only (get-treasury-allocation (allocation-id uint))
+  (map-get? treasury-allocations allocation-id)
+)
+
+(define-private (allocate-funds (proposal-id uint) (amount uint) (recipient principal))
+  (let
+    (
+      (allocation-id proposal-id)
+      (current-history (unwrap! (get-funding-history recipient) ERR_USER_NOT_FOUND))
+    )
+    (asserts! (<= amount (get-available-treasury)) ERR_INSUFFICIENT_TREASURY)
+    
+    (map-set treasury-allocations allocation-id
+      {
+        proposal-id: proposal-id,
+        amount: amount,
+        recipient: recipient,
+        allocated-at: stacks-block-height,
+        claimed: false
+      }
+    )
+    
+    (map-set funding-history recipient
+      {
+        total-received: (+ (get total-received current-history) amount),
+        proposals-funded: (+ (get proposals-funded current-history) u1),
+        last-funding: stacks-block-height
+      }
+    )
+    
+    (var-set total-allocated (+ (var-get total-allocated) amount))
+    (as-contract (stx-transfer? amount tx-sender recipient))
+  )
+)
+
+(define-public (deposit-treasury (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set treasury-balance (+ (var-get treasury-balance) amount))
+    (ok amount)
+  )
+)
+
+(define-public (set-max-funding (new-max uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set max-funding-per-proposal new-max)
+    (ok new-max)
   )
 )
 
