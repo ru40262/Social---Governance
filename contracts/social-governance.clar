@@ -10,6 +10,8 @@
 (define-constant ERR_INSUFFICIENT_TREASURY (err u108))
 (define-constant ERR_FUNDING_LIMIT_EXCEEDED (err u109))
 (define-constant ERR_INVALID_RECIPIENT (err u110))
+(define-constant ERR_QUORUM_NOT_MET (err u111))
+(define-constant ERR_INVALID_QUORUM (err u112))
 
 (define-data-var proposal-counter uint u0)
 
@@ -22,6 +24,9 @@
 (define-data-var treasury-balance uint u0)
 (define-data-var max-funding-per-proposal uint u1000000)
 (define-data-var total-allocated uint u0)
+(define-data-var minimum-quorum-percentage uint u10)
+(define-data-var total-registered-voters uint u0)
+(define-data-var quorum-enabled bool true)
 
 (define-map proposals
   uint
@@ -35,7 +40,9 @@
     executed: bool,
     funding-request: uint,
     funding-recipient: (optional principal),
-    funded: bool
+    funded: bool,
+    participant-count: uint,
+    quorum-required: uint
   }
 )
 
@@ -152,6 +159,7 @@
     (
       (proposal-id (+ (var-get proposal-counter) u1))
       (end-block (+ stacks-block-height duration))
+      (required-quorum (calculate-required-quorum))
     )
     (map-set proposals proposal-id
       {
@@ -164,7 +172,9 @@
         executed: false,
         funding-request: u0,
         funding-recipient: none,
-        funded: false
+        funded: false,
+        participant-count: u0,
+        quorum-required: required-quorum
       }
     )
     (map-set proposal-results proposal-id
@@ -186,6 +196,7 @@
       (proposal-id (+ (var-get proposal-counter) u1))
       (end-block (+ stacks-block-height duration))
       (current-treasury (var-get treasury-balance))
+      (required-quorum (calculate-required-quorum))
     )
     (asserts! (<= funding-amount (var-get max-funding-per-proposal)) ERR_FUNDING_LIMIT_EXCEEDED)
     (asserts! (<= funding-amount current-treasury) ERR_INSUFFICIENT_TREASURY)
@@ -202,7 +213,9 @@
         executed: false,
         funding-request: funding-amount,
         funding-recipient: (some recipient),
-        funded: false
+        funded: false,
+        participant-count: u0,
+        quorum-required: required-quorum
       }
     )
     (map-set proposal-results proposal-id
@@ -249,7 +262,8 @@
       (merge proposal
         {
           total-votes: (+ (get total-votes proposal) weighted-vote-strength),
-          total-cost: (+ (get total-cost proposal) vote-cost)
+          total-cost: (+ (get total-cost proposal) vote-cost),
+          participant-count: (+ (get participant-count proposal) u1)
         }
       )
     )
@@ -285,9 +299,11 @@
       (proposal-passed (> (get yes-votes results) (get no-votes results)))
       (funding-amount (get funding-request proposal))
       (funding-recipient (get funding-recipient proposal))
+      (quorum-met (check-quorum-met proposal-id))
     )
     (asserts! (>= stacks-block-height (get end-block proposal)) ERR_PROPOSAL_ACTIVE)
     (asserts! (not (get executed proposal)) ERR_PROPOSAL_ENDED)
+    (asserts! quorum-met ERR_QUORUM_NOT_MET)
     
     (map-set proposals proposal-id
       (merge proposal { executed: true })
@@ -451,6 +467,102 @@
     (var-set max-funding-per-proposal new-max)
     (ok new-max)
   )
+)
+
+(define-read-only (calculate-required-quorum)
+  (let
+    (
+      (total-voters (var-get total-registered-voters))
+      (quorum-percentage (var-get minimum-quorum-percentage))
+    )
+    (if (> total-voters u0)
+      (/ (* total-voters quorum-percentage) u100)
+      u1
+    )
+  )
+)
+
+(define-read-only (check-quorum-met (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal
+    (let
+      (
+        (participants (get participant-count proposal))
+        (required (get quorum-required proposal))
+        (quorum-active (var-get quorum-enabled))
+      )
+      (if quorum-active
+        (>= participants required)
+        true
+      )
+    )
+    false
+  )
+)
+
+(define-read-only (get-quorum-status (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal
+    (ok {
+      participant-count: (get participant-count proposal),
+      quorum-required: (get quorum-required proposal),
+      quorum-met: (check-quorum-met proposal-id),
+      quorum-percentage: (if (> (get quorum-required proposal) u0)
+                           (/ (* (get participant-count proposal) u100) (get quorum-required proposal))
+                           u0)
+    })
+    ERR_PROPOSAL_NOT_FOUND
+  )
+)
+
+(define-read-only (get-participation-rate (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal
+    (let
+      (
+        (participants (get participant-count proposal))
+        (total-voters (var-get total-registered-voters))
+      )
+      (if (> total-voters u0)
+        (/ (* participants u100) total-voters)
+        u0
+      )
+    )
+    u0
+  )
+)
+
+(define-public (register-voter)
+  (begin
+    (var-set total-registered-voters (+ (var-get total-registered-voters) u1))
+    (ok (var-get total-registered-voters))
+  )
+)
+
+(define-public (set-quorum-percentage (new-percentage uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (and (>= new-percentage u1) (<= new-percentage u100)) ERR_INVALID_QUORUM)
+    (var-set minimum-quorum-percentage new-percentage)
+    (ok new-percentage)
+  )
+)
+
+(define-public (toggle-quorum)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set quorum-enabled (not (var-get quorum-enabled)))
+    (ok (var-get quorum-enabled))
+  )
+)
+
+(define-read-only (get-quorum-settings)
+  {
+    enabled: (var-get quorum-enabled),
+    minimum-percentage: (var-get minimum-quorum-percentage),
+    total-registered-voters: (var-get total-registered-voters),
+    current-required-quorum: (calculate-required-quorum)
+  }
 )
 
 
