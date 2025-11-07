@@ -13,6 +13,10 @@
 (define-constant ERR_QUORUM_NOT_MET (err u111))
 (define-constant ERR_INVALID_QUORUM (err u112))
 
+(define-constant ERR_ALLOCATION_NOT_FOUND (err u113))
+(define-constant ERR_ALREADY_CLAIMED (err u114))
+(define-constant ERR_NOT_RECIPIENT (err u115))
+
 (define-data-var proposal-counter uint u0)
 
 (define-constant ERR_USER_NOT_FOUND (err u201))
@@ -426,7 +430,6 @@
   (let
     (
       (allocation-id proposal-id)
-      (current-history (unwrap! (get-funding-history recipient) ERR_USER_NOT_FOUND))
     )
     (asserts! (<= amount (get-available-treasury)) ERR_INSUFFICIENT_TREASURY)
     
@@ -439,17 +442,47 @@
         claimed: false
       }
     )
-    
-    (map-set funding-history recipient
+    (var-set total-allocated (+ (var-get total-allocated) amount))
+    (ok true)
+  )
+)
+
+(define-read-only (get-claimable-amount (proposal-id uint))
+  (match (map-get? treasury-allocations proposal-id)
+    allocation
+    (if (and (not (get claimed allocation)) (is-eq (get recipient allocation) tx-sender))
+      (get amount allocation)
+      u0
+    )
+    u0
+  )
+)
+
+(define-public (claim-allocation (proposal-id uint))
+  (let
+    (
+      (allocation (unwrap! (map-get? treasury-allocations proposal-id) ERR_ALLOCATION_NOT_FOUND))
+      (amount (get amount allocation))
+      (recipient (get recipient allocation))
+      (claimed (get claimed allocation))
+      (contract-principal (as-contract tx-sender))
+      (current-history (unwrap! (get-funding-history tx-sender) ERR_USER_NOT_FOUND))
+    )
+    (asserts! (not claimed) ERR_ALREADY_CLAIMED)
+    (asserts! (is-eq tx-sender recipient) ERR_NOT_RECIPIENT)
+    (asserts! (<= amount (var-get treasury-balance)) ERR_INSUFFICIENT_TREASURY)
+    (try! (stx-transfer? amount contract-principal tx-sender))
+    (map-set treasury-allocations proposal-id (merge allocation { claimed: true }))
+    (map-set funding-history tx-sender
       {
         total-received: (+ (get total-received current-history) amount),
         proposals-funded: (+ (get proposals-funded current-history) u1),
         last-funding: stacks-block-height
       }
     )
-    
-    (var-set total-allocated (+ (var-get total-allocated) amount))
-    (as-contract (stx-transfer? amount tx-sender recipient))
+    (var-set total-allocated (- (var-get total-allocated) amount))
+    (var-set treasury-balance (- (var-get treasury-balance) amount))
+    (ok amount)
   )
 )
 
